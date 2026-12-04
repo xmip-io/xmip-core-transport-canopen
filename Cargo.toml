@@ -3,7 +3,7 @@ name = "xmip-core-transport-canopen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-canopen"
+repository = "https://github.com/xmip-io/xmip-core-transport-canopen"
 description = "CANopen transport: CiA 301 over CAN — NMT, expedited and segmented SDO to an object dictionary index and subindex, PDO mapping at its minimum; a Stream travels as a domain object. A xmip-core-transport technology."
 publish.workspace = true
 
