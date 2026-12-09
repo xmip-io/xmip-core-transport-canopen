@@ -36,7 +36,6 @@ pub enum Command {
     Start = 0x01,
     Stop = 0x02,
     PreOperational = 0x80,
-    Reset = 0x81,
 }
 
 /// Where a node is in its NMT state machine.
