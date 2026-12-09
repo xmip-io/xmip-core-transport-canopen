@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 // An SDO read off a bus is a Party's bytes: every sum and every index on
 // them is checked (learn-rust-design.md rule 13).
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that are objects in a `CANopen` node's dictionary. One object —
 //! an index and a subindex — is one Stream: reading it is an SDO upload,
