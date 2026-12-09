@@ -327,7 +327,7 @@ impl Loopback for CanOpenTransport {
 mod tests {
     use super::*;
     use transport::payload::edge_payloads;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
     /// A Location's master built on `bus` from its settings, as `open`
     /// builds it on the bus its address names: on a simulated bus by its own
@@ -362,11 +362,11 @@ mod tests {
 
     #[test]
     fn canopen_declares_its_settings_and_reads_through_them() {
-        assert_eq!(CanOpenTransport::SETTINGS.problems(), Vec::<String>::new());
+        CanOpenTransport::SETTINGS.assert_sound();
         let given = [
             ("node".to_string(), Given::Integer(5)),
             ("index".to_string(), Given::Integer(0x6040)),
-            ("timeout".to_string(), Given::Text("200ms".to_string())),
+            given("timeout", "200ms"),
         ];
         let built = built_on(can_bus::simulated("can0"), Applies::Send, &given);
         assert_eq!(built.node, 5);
