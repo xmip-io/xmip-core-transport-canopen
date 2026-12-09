@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// An SDO read off a bus is a Party's bytes: every sum and every index on
+// them is checked (learn-rust-design.md rule 13).
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that are objects in a `CANopen` node's dictionary. One object —
 //! an index and a subindex — is one Stream: reading it is an SDO upload,
@@ -69,11 +72,11 @@ use transport::{Acknowledgement, Arrived, Configured, Directions, Transport};
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-use crate::sdo::{CAN, CLIENT_BASE, SERVER_BASE, client};
+use crate::sdo::{CAN, CLIENT_BASE, SERVER_BASE, client, cob_id};
 
 /// The master's side of one bus, addressing one node's one object.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CanOpenTransport {
     bus: Arc<dyn Bus>,
     node: u8,
@@ -128,11 +131,8 @@ impl CanOpenTransport {
     /// # Errors
     /// More than eight bytes, or a bus that refused the frame.
     pub fn pdo(&self, node: u8, data: &[u8]) -> Result<()> {
-        self.bus.transmit(&Frame::new(
-            node::RPDO1_BASE + u32::from(node),
-            false,
-            data,
-        )?)
+        self.bus
+            .transmit(&Frame::new(cob_id(node::RPDO1_BASE, node), false, data)?)
     }
 
     /// Write `bytes` to `index:subindex` on `node`: expedited when they fit
@@ -141,7 +141,7 @@ impl CanOpenTransport {
     /// # Errors
     /// A node that aborts, answers out of turn, or stops answering.
     pub fn download(&self, node: u8, index: u16, subindex: u8, bytes: &[u8]) -> Result<()> {
-        client::download(&CAN, index, subindex, bytes, |sdo| self.request(node, sdo))
+        client::download(&CAN, index, subindex, bytes, |sdo| self.request(node, &sdo))
     }
 
     /// Read `index:subindex` from `node`.
@@ -149,23 +149,26 @@ impl CanOpenTransport {
     /// # Errors
     /// A node that aborts, answers out of turn, or stops answering.
     pub fn upload(&self, node: u8, index: u16, subindex: u8) -> Result<Vec<u8>> {
-        client::upload(&CAN, index, subindex, |sdo| self.request(node, sdo))
+        client::upload(&CAN, index, subindex, |sdo| self.request(node, &sdo))
     }
 
-    /// One SDO request to `node` and its answer.
+    /// One SDO request to `node` and its answer. Another node's frame is
+    /// skipped, the deadline still counted.
     fn request(&self, node: u8, request: &Sdo) -> Result<Sdo> {
-        let node = u32::from(node);
-        self.bus
-            .transmit(&Frame::new(CLIENT_BASE + node, false, &request.encode()?)?)?;
-        let deadline = Instant::now() + self.timeout;
+        self.bus.transmit(&Frame::new(
+            cob_id(CLIENT_BASE, node),
+            false,
+            &request.encode()?,
+        )?)?;
+        // A wait longer than the clock counts never ends.
+        let deadline = Instant::now().checked_add(self.timeout);
         loop {
-            if let Some(frame) = self.bus.receive(self.timeout)? {
-                if frame.id == SERVER_BASE + node {
-                    return Sdo::decode(&frame.data, false);
-                }
-                continue;
+            if let Some(frame) = self.bus.receive(self.timeout)?
+                && frame.id == cob_id(SERVER_BASE, node)
+            {
+                return Sdo::decode(&frame.data, false);
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(protocol_error(
                     "the node did not answer before the deadline",
                 ));
@@ -179,12 +182,7 @@ impl CanOpenTransport {
     /// # Errors
     /// A target that is not `<node>/0x<index>/<sub>`.
     fn resolve(&self, target: &str) -> Result<(u8, u16, u8)> {
-        let path = match Target::under(Self::SCHEMES, target)
-            .map(|named| (named.authority(), named.path()))
-        {
-            Some((_, path)) => path,
-            None => target,
-        };
+        let path = Target::under(Self::SCHEMES, target).map_or(target, |named| named.path());
         let Some(path) = transport::destination::named(path) else {
             return Ok((self.node, self.index, self.subindex));
         };
@@ -274,11 +272,17 @@ impl CanOpenTransport {
     /// # Errors
     /// A node, index or subindex out of its range.
     pub(crate) fn on(bus: Arc<dyn Bus>, settings: &Read) -> Result<Self> {
-        let out_of_range = |name: &str| protocol_error(format!("{name} out of range"));
-        let node = u8::try_from(settings.integer("node")).map_err(|_| out_of_range("node"))?;
-        let index = u16::try_from(settings.integer("index")).map_err(|_| out_of_range("index"))?;
-        let subindex =
-            u8::try_from(settings.integer("subindex")).map_err(|_| out_of_range("subindex"))?;
+        // Each conversion's error says no more than that it is out of range.
+        let out_of_range = |name: &str| Err(protocol_error(format!("{name} out of range")));
+        let Ok(node) = u8::try_from(settings.integer("node")) else {
+            return out_of_range("node");
+        };
+        let Ok(index) = u16::try_from(settings.integer("index")) else {
+            return out_of_range("index");
+        };
+        let Ok(subindex) = u8::try_from(settings.integer("subindex")) else {
+            return out_of_range("subindex");
+        };
         Ok(Self::new(bus, node).about(index, subindex))
     }
 
@@ -289,7 +293,9 @@ impl CanOpenTransport {
         let node = Node::new(1).with_object(STREAM_OBJECT.0, STREAM_OBJECT.1, Vec::new());
         let master = Self::new(Arc::new(node), 1).timing_out_after(LOOPBACK_TIMEOUT);
         // A start is answered with a heartbeat; nobody is reading, and the
-        // SDO client skips what is not its answer.
+        // SDO client skips what is not its answer. A start that failed
+        // changes nothing: the round speaks SDO, which a node answers
+        // pre-operational too.
         drop(master.nmt(Command::Start, 1));
         master
     }
@@ -300,7 +306,7 @@ impl CanOpenTransport {
 #[cfg(feature = "default")]
 impl Loopback for CanOpenTransport {
     fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Named(&[context::property::CANOPEN_NODE_ID])
+        ArrivalIdentity::Named(&[CANOPEN_NODE_ID])
     }
 
     /// The node holding what the master wrote, until it is uploaded back.

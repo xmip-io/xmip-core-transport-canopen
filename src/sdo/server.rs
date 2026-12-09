@@ -12,6 +12,7 @@ use super::{ABORT_COMMAND, ABORT_LENGTH, ABORT_NO_OBJECT, ABORT_TOGGLE, Opening,
 const DEVICE_TYPE: (u16, u8) = (0x1000, 0);
 
 /// A segmented transfer in progress.
+#[derive(Debug)]
 struct Transfer {
     index: u16,
     subindex: u8,
@@ -22,6 +23,7 @@ struct Transfer {
 }
 
 /// An object dictionary and the transfers against it.
+#[derive(Debug)]
 pub struct Server {
     window: Window,
     dictionary: HashMap<(u16, u8), Vec<u8>>,
@@ -94,6 +96,8 @@ impl Server {
         match opening {
             Opening::Expedited(data) => self.insert(index, sub, data),
             Opening::Sized { size, data } => {
+                // A size past what this machine addresses is a ceiling no
+                // initiate's data reaches.
                 let whole = usize::try_from(size).unwrap_or(usize::MAX);
                 if data.len() > whole {
                     return abort(index, sub, ABORT_LENGTH);
@@ -126,7 +130,7 @@ impl Server {
             self.download = None;
             return abort(index, sub, ABORT_TOGGLE);
         }
-        transfer.toggle = !toggle;
+        transfer.toggle.toggle();
         transfer.bytes.extend_from_slice(data);
         if last && let Some(done) = self.download.take() {
             self.insert(done.index, done.subindex, done.bytes);
@@ -145,9 +149,11 @@ impl Server {
                 opening: Opening::Expedited(bytes),
             };
         }
-        let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let Ok(size) = u32::try_from(bytes.len()) else {
+            return abort(index, sub, ABORT_LENGTH);
+        };
         let first = bytes.len().min(self.window.initiate);
-        let data = bytes[..first].to_vec();
+        let data = bytes.get(..first).map_or_default(<[u8]>::to_vec);
         if self.window.initiate == 0 || first < bytes.len() {
             self.upload = Some(Transfer {
                 index,
@@ -173,9 +179,15 @@ impl Server {
             self.upload = None;
             return abort(index, sub, ABORT_TOGGLE);
         }
-        transfer.toggle = !toggle;
-        let end = (transfer.at + self.window.segment.max(1)).min(transfer.bytes.len());
-        let data = transfer.bytes[transfer.at..end].to_vec();
+        transfer.toggle.toggle();
+        let end = transfer
+            .at
+            .saturating_add(self.window.segment.max(1))
+            .min(transfer.bytes.len());
+        let data = transfer
+            .bytes
+            .get(transfer.at..end)
+            .map_or_default(<[u8]>::to_vec);
         transfer.at = end;
         let last = end == transfer.bytes.len();
         if last {

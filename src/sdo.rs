@@ -28,6 +28,15 @@ pub const CLIENT_BASE: u32 = 0x600;
 /// The COB-ID a server answers from, plus the node.
 pub const SERVER_BASE: u32 = 0x580;
 
+/// The COB-ID a function's `base` names for `node`: the base plus the node,
+/// `CiA 301` section 7.3.5. Every base is below 0x800 and a node is a byte,
+/// so the sum stays far inside the 29 bits an identifier holds and never
+/// wraps.
+#[must_use]
+pub(crate) fn cob_id(base: u32, node: u8) -> u32 {
+    base.wrapping_add(u32::from(node))
+}
+
 /// The shortest SDO: a command specifier, index, subindex and four bytes.
 const SDO_LENGTH: usize = 8;
 /// The payload a segment of one CAN frame carries beside its specifier.
@@ -132,41 +141,35 @@ impl Sdo {
     /// # Errors
     /// An expedited transfer of no bytes or of more than four.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; SDO_LENGTH];
-        match self {
+        Ok(match self {
             Self::InitiateDownload {
                 index,
                 subindex,
                 opening,
-            } => initiate(&mut out, 0x20, *index, *subindex, opening)?,
+            } => initiate(0x20, *index, *subindex, opening)?,
             Self::UploadOpened {
                 index,
                 subindex,
                 opening,
-            } => initiate(&mut out, 0x40, *index, *subindex, opening)?,
+            } => initiate(0x40, *index, *subindex, opening)?,
             Self::DownloadAccepted { index, subindex } => {
-                out[0] = 0x60;
-                multiplexer(&mut out, *index, *subindex);
+                multiplexed(0x60, *index, *subindex, [0; 4])
             }
             Self::DownloadSegment { toggle, data, last }
-            | Self::UploadData { toggle, data, last } => segment(&mut out, *toggle, data, *last),
-            Self::SegmentAccepted { toggle } => out[0] = 0x20 | toggle_bit(*toggle),
-            Self::InitiateUpload { index, subindex } => {
-                out[0] = 0x40;
-                multiplexer(&mut out, *index, *subindex);
+            | Self::UploadData { toggle, data, last } => segment(*toggle, data, *last),
+            Self::SegmentAccepted { toggle } => {
+                multiplexed(0x20 | toggle_bit(*toggle), 0, 0, [0; 4])
             }
-            Self::UploadSegment { toggle } => out[0] = 0x60 | toggle_bit(*toggle),
+            Self::InitiateUpload { index, subindex } => {
+                multiplexed(0x40, *index, *subindex, [0; 4])
+            }
+            Self::UploadSegment { toggle } => multiplexed(0x60 | toggle_bit(*toggle), 0, 0, [0; 4]),
             Self::Abort {
                 index,
                 subindex,
                 code,
-            } => {
-                out[0] = 0x80;
-                multiplexer(&mut out, *index, *subindex);
-                out[4..8].copy_from_slice(&code.to_le_bytes());
-            }
-        }
-        Ok(out)
+            } => multiplexed(0x80, *index, *subindex, code.to_le_bytes()),
+        })
     }
 
     /// The exchange `bytes` carry, read as a request when `request` and as
@@ -176,43 +179,45 @@ impl Sdo {
     /// # Errors
     /// Fewer than eight bytes, or a specifier neither direction uses.
     pub fn decode(bytes: &[u8], request: bool) -> Result<Self> {
-        if bytes.len() < SDO_LENGTH {
-            return Err(protocol_error("an SDO shorter than eight bytes"));
-        }
-        let specifier = bytes[0] >> 5;
-        let index = u16::from_le_bytes([bytes[1], bytes[2]]);
-        let subindex = bytes[3];
-        let toggle = bytes[0] & 0x10 != 0;
-        let last = bytes[0] & 0x01 != 0;
-        Ok(match (specifier, request) {
+        let (head, stretch) = bytes
+            .split_first_chunk::<SDO_LENGTH>()
+            .ok_or_else(|| protocol_error("an SDO shorter than eight bytes"))?;
+        let [command, low, high, subindex, a, b, c, d] = *head;
+        let four = [a, b, c, d];
+        // What follows the command: a segment's data, padding and all.
+        let after = bytes.get(1..).unwrap_or_default();
+        let index = u16::from_le_bytes([low, high]);
+        let toggle = command & 0x10 != 0;
+        let last = command & 0x01 != 0;
+        Ok(match (command >> 5, request) {
             (0, true) => Self::DownloadSegment {
                 toggle,
-                data: segment_data(bytes),
+                data: segment_data(command, after),
                 last,
             },
             (0, false) => Self::UploadData {
                 toggle,
-                data: segment_data(bytes),
+                data: segment_data(command, after),
                 last,
             },
             (1, true) => Self::InitiateDownload {
                 index,
                 subindex,
-                opening: opening(bytes),
+                opening: opening(command, four, stretch),
             },
             (1, false) => Self::SegmentAccepted { toggle },
             (2, true) => Self::InitiateUpload { index, subindex },
             (2, false) => Self::UploadOpened {
                 index,
                 subindex,
-                opening: opening(bytes),
+                opening: opening(command, four, stretch),
             },
             (3, true) => Self::UploadSegment { toggle },
             (3, false) => Self::DownloadAccepted { index, subindex },
             (4, _) => Self::Abort {
                 index,
                 subindex,
-                code: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                code: u32::from_le_bytes(four),
             },
             (other, _) => {
                 return Err(protocol_error(format!(
@@ -223,9 +228,12 @@ impl Sdo {
     }
 }
 
-fn multiplexer(out: &mut [u8], index: u16, subindex: u8) {
-    out[1..3].copy_from_slice(&index.to_le_bytes());
-    out[3] = subindex;
+/// The eight bytes of an SDO that carries the multiplexer: its command, the
+/// index and subindex, and four bytes of data, a size or a reason.
+fn multiplexed(command: u8, index: u16, subindex: u8, four: [u8; 4]) -> Vec<u8> {
+    let [low, high] = index.to_le_bytes();
+    let [a, b, c, d] = four;
+    vec![command, low, high, subindex, a, b, c, d]
 }
 
 const fn toggle_bit(toggle: bool) -> u8 {
@@ -234,71 +242,73 @@ const fn toggle_bit(toggle: bool) -> u8 {
 
 /// An initiate under `base`: the e, s and n bits, the multiplexer, and
 /// the expedited data or the size and what follows it.
-fn initiate(
-    out: &mut Vec<u8>,
-    base: u8,
-    index: u16,
-    subindex: u8,
-    opening: &Opening,
-) -> Result<()> {
-    multiplexer(out, index, subindex);
+fn initiate(base: u8, index: u16, subindex: u8, opening: &Opening) -> Result<Vec<u8>> {
     match opening {
         Opening::Expedited(data) => {
-            if data.is_empty() || data.len() > EXPEDITED_DATA {
-                return Err(protocol_error("an expedited SDO carries one to four bytes"));
+            let unused = EXPEDITED_DATA
+                .checked_sub(data.len())
+                .filter(|_| !data.is_empty())
+                .and_then(|unused| u8::try_from(unused).ok())
+                .ok_or_else(|| protocol_error("an expedited SDO carries one to four bytes"))?;
+            let mut four = [0; EXPEDITED_DATA];
+            for (slot, byte) in four.iter_mut().zip(data) {
+                *slot = *byte;
             }
-            out[4..4 + data.len()].copy_from_slice(data);
-            let unused = u8::try_from(EXPEDITED_DATA - data.len()).unwrap_or(0);
-            out[0] = base | 0x03 | (unused << 2);
+            Ok(multiplexed(
+                base | 0x03 | (unused << 2),
+                index,
+                subindex,
+                four,
+            ))
         }
         Opening::Sized { size, data } => {
-            out[0] = base | 0x01;
-            out[4..8].copy_from_slice(&size.to_le_bytes());
+            let mut out = multiplexed(base | 0x01, index, subindex, size.to_le_bytes());
             out.extend_from_slice(data);
+            Ok(out)
         }
     }
-    Ok(())
 }
 
 /// A segment: the t, n and c bits, and its data, padded to eight bytes
 /// when shorter than seven — n counting the padding — and stretched past
 /// them when longer.
-fn segment(out: &mut Vec<u8>, toggle: bool, data: &[u8], last: bool) {
-    let unused = SEGMENT_DATA.saturating_sub(data.len());
-    out.truncate(1);
+fn segment(toggle: bool, data: &[u8], last: bool) -> Vec<u8> {
+    // At most seven, so it fits n's three bits.
+    let unused = u8::try_from(SEGMENT_DATA.saturating_sub(data.len())).unwrap_or_default();
+    let mut out = Vec::with_capacity(SDO_LENGTH.max(data.len().saturating_add(1)));
+    out.push(toggle_bit(toggle) | (unused << 1) | u8::from(last));
     out.extend_from_slice(data);
-    out.resize(out.len() + unused, 0);
-    out[0] = toggle_bit(toggle) | (u8::try_from(unused).unwrap_or(0) << 1) | u8::from(last);
+    out.resize(out.len().max(SDO_LENGTH), 0);
+    out
 }
 
-fn opening(bytes: &[u8]) -> Opening {
-    let expedited = bytes[0] & 0x02 != 0;
-    let sized = bytes[0] & 0x01 != 0;
+/// How an initiate under `command` opens: its four data bytes, the
+/// expedited object or its size, and what a stretched one carries after.
+fn opening(command: u8, four: [u8; 4], stretch: &[u8]) -> Opening {
+    let expedited = command & 0x02 != 0;
+    let sized = command & 0x01 != 0;
     if expedited {
-        let unused = usize::from((bytes[0] >> 2) & 0x03);
-        let length = if sized {
-            EXPEDITED_DATA - unused
+        let unused = if sized {
+            usize::from((command >> 2) & 0x03)
         } else {
-            EXPEDITED_DATA
+            0
         };
-        return Opening::Expedited(bytes[4..4 + length].to_vec());
+        let length = EXPEDITED_DATA.saturating_sub(unused);
+        return Opening::Expedited(four.into_iter().take(length).collect());
     }
-    let size = if sized {
-        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
-    } else {
-        0
-    };
     Opening::Sized {
-        size,
-        data: bytes[SDO_LENGTH..].to_vec(),
+        size: if sized { u32::from_le_bytes(four) } else { 0 },
+        data: stretch.to_vec(),
     }
 }
 
-/// A segment's data: what follows the specifier, less the unused bytes
-/// it counts — at most seven, so never past the eight an SDO has.
-fn segment_data(bytes: &[u8]) -> Vec<u8> {
-    let unused = usize::from((bytes[0] >> 1) & 0x07);
-    bytes[1..bytes.len() - unused].to_vec()
+/// A segment's data: what follows its command, `after`, less the unused
+/// bytes the command counts — at most seven, never past the seven a
+/// segment has.
+fn segment_data(command: u8, after: &[u8]) -> Vec<u8> {
+    let unused = usize::from((command >> 1) & 0x07);
+    let kept = after.len().saturating_sub(unused);
+    after.get(..kept).map_or_default(<[u8]>::to_vec)
 }
 
 #[cfg(test)]
@@ -363,7 +373,7 @@ mod tests {
         };
         assert_eq!(round(&segment, true), [0x19, 1, 2, 3, 0, 0, 0, 0]);
         let took = Sdo::SegmentAccepted { toggle: true };
-        assert_eq!(round(&took, false)[0], 0x30);
+        assert_eq!(round(&took, false), [0x30, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -378,14 +388,18 @@ mod tests {
         };
         let bytes = round(&open, true);
         assert_eq!(bytes.len(), 248);
-        assert_eq!(&bytes[..8], &[0x21, 0x00, 0x20, 0x00, 0xe8, 0x03, 0, 0]);
+        assert!(bytes.starts_with(&[0x21, 0x00, 0x20, 0x00, 0xe8, 0x03, 0, 0]));
         let long = Sdo::UploadData {
             toggle: false,
             data: vec![9; 200],
             last: true,
         };
         let bytes = round(&long, false);
-        assert_eq!((bytes.len(), bytes[0]), (201, 0x01), "no unused bytes");
+        assert_eq!(
+            (bytes.len(), bytes.first()),
+            (201, Some(&0x01)),
+            "no unused bytes"
+        );
         let empty = Sdo::DownloadSegment {
             toggle: false,
             data: Vec::new(),
