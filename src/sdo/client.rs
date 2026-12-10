@@ -22,22 +22,30 @@ pub fn download(
     index: u16,
     subindex: u8,
     bytes: &[u8],
-    mut call: impl FnMut(&Sdo) -> Result<Sdo>,
+    mut call: impl FnMut(Sdo) -> Result<Sdo>,
 ) -> Result<()> {
-    let size = u32::try_from(bytes.len()).map_err(|_| protocol_error("over what an SDO sizes"))?;
+    let Ok(size) = u32::try_from(bytes.len()) else {
+        return Err(protocol_error(format!(
+            "{} bytes, over the 32-bit size an SDO says",
+            bytes.len()
+        )));
+    };
     let (opening, rest) = if !bytes.is_empty() && bytes.len() <= window.expedited {
         (Opening::Expedited(bytes.to_vec()), None)
     } else {
-        let first = bytes.len().min(window.initiate);
-        let data = bytes[..first].to_vec();
-        (Opening::Sized { size, data }, Some(&bytes[first..]))
+        // What the initiate carries, at most the whole object.
+        let (first, rest) = bytes
+            .split_at_checked(window.initiate)
+            .unwrap_or((bytes, &[]));
+        let data = first.to_vec();
+        (Opening::Sized { size, data }, Some(rest))
     };
     let open = Sdo::InitiateDownload {
         index,
         subindex,
         opening,
     };
-    match call(&open)? {
+    match call(open)? {
         Sdo::DownloadAccepted { .. } => {}
         other => return Err(unexpected(&other)),
     }
@@ -51,19 +59,19 @@ pub fn download(
     } else {
         Vec::new()
     };
-    let total = segments.len();
+    let mut segments = segments.into_iter().peekable();
     let mut toggle = false;
-    for (n, chunk) in segments.into_iter().enumerate() {
+    while let Some(chunk) = segments.next() {
         let segment = Sdo::DownloadSegment {
             toggle,
             data: chunk.to_vec(),
-            last: n + 1 == total,
+            last: segments.peek().is_none(),
         };
-        match call(&segment)? {
+        match call(segment)? {
             Sdo::SegmentAccepted { toggle: took } if took == toggle => {}
             other => return Err(unexpected(&other)),
         }
-        toggle = !toggle;
+        toggle.toggle();
     }
     Ok(())
 }
@@ -78,13 +86,15 @@ pub fn upload(
     window: &Window,
     index: u16,
     subindex: u8,
-    mut call: impl FnMut(&Sdo) -> Result<Sdo>,
+    mut call: impl FnMut(Sdo) -> Result<Sdo>,
 ) -> Result<Vec<u8>> {
-    let (size, mut bytes) = match call(&Sdo::InitiateUpload { index, subindex })? {
+    let (size, mut bytes) = match call(Sdo::InitiateUpload { index, subindex })? {
         Sdo::UploadOpened {
             opening: Opening::Expedited(data),
             ..
         } => return Ok(data),
+        // A size past what this machine addresses is a ceiling no upload
+        // reaches, so the count below refuses it.
         Sdo::UploadOpened {
             opening: Opening::Sized { size, data },
             ..
@@ -94,18 +104,18 @@ pub fn upload(
     let mut done = window.initiate > 0 && bytes.len() >= size;
     let mut toggle = false;
     while !done {
-        match call(&Sdo::UploadSegment { toggle })? {
+        match call(Sdo::UploadSegment { toggle })? {
             Sdo::UploadData {
                 toggle: got,
                 data,
                 last,
             } if got == toggle => {
-                bytes.extend_from_slice(&data);
+                bytes.extend(data);
                 done = last;
             }
             other => return Err(unexpected(&other)),
         }
-        toggle = !toggle;
+        toggle.toggle();
     }
     if size != 0 && bytes.len() != size {
         return Err(protocol_error(format!(
@@ -128,6 +138,7 @@ mod tests {
     use super::*;
     use crate::sdo::server::Server;
     use crate::sdo::{ABORT_NO_OBJECT, CAN};
+    use transport::payload::patterned;
 
     const MAILBOX: Window = Window {
         expedited: 0,
@@ -136,7 +147,7 @@ mod tests {
     };
 
     /// A client and a server over `window`, every SDO through its bytes.
-    fn wire(server: &mut Server) -> impl FnMut(&Sdo) -> Result<Sdo> + '_ {
+    fn wire(server: &mut Server) -> impl FnMut(Sdo) -> Result<Sdo> + '_ {
         |request| {
             let asked = Sdo::decode(&request.encode()?, true)?;
             Sdo::decode(&server.serve(asked).encode()?, false)
@@ -148,9 +159,7 @@ mod tests {
         for window in [CAN, MAILBOX] {
             let mut server = Server::new(window).with_object(0x2000, 0, Vec::new());
             for length in [0, 1, 4, 5, 7, 8, 20, 21, 50, 51, 300] {
-                let bytes: Vec<u8> = (0..length)
-                    .map(|i| u8::try_from(i % 251).unwrap_or(0))
-                    .collect();
+                let bytes = patterned(length);
                 download(&window, 0x2000, 0, &bytes, wire(&mut server)).expect("download");
                 assert_eq!(server.object(0x2000, 0), Some(bytes.as_slice()), "{length}");
                 let back = upload(&window, 0x2000, 0, wire(&mut server)).expect("upload");
@@ -167,7 +176,7 @@ mod tests {
             error.message.contains(&format!("{ABORT_NO_OBJECT:#010x}")),
             "{error}"
         );
-        let lying = |request: &Sdo| {
+        let lying = |request: Sdo| {
             Ok(match request {
                 Sdo::InitiateUpload { .. } => Sdo::UploadOpened {
                     index: 1,

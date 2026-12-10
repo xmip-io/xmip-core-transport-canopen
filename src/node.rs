@@ -17,7 +17,7 @@ use can_bus::{Bus, Frame};
 use transport::error::Result;
 
 use crate::sdo::server::Server;
-use crate::sdo::{ABORT_COMMAND, CAN, CLIENT_BASE, SERVER_BASE, Sdo};
+use crate::sdo::{ABORT_COMMAND, CAN, CLIENT_BASE, SERVER_BASE, Sdo, cob_id};
 
 /// The COB-ID of network management: every node listens.
 pub const NMT: u32 = 0x000;
@@ -36,7 +36,6 @@ pub enum Command {
     Start = 0x01,
     Stop = 0x02,
     PreOperational = 0x80,
-    Reset = 0x81,
 }
 
 /// Where a node is in its NMT state machine.
@@ -59,6 +58,7 @@ impl State {
     }
 }
 
+#[derive(Debug)]
 struct Inner {
     state: State,
     sdo: Server,
@@ -66,6 +66,7 @@ struct Inner {
 }
 
 /// One node on the bus.
+#[derive(Debug)]
 pub struct Node {
     id: u8,
     inner: Mutex<Inner>,
@@ -120,10 +121,11 @@ impl Node {
 
     fn take(&self, frame: &Frame) {
         let mut inner = self.inner.locked();
-        let id = u32::from(self.id);
         if frame.id == NMT {
             inner.nmt(self.id, &frame.data);
-        } else if frame.id == CLIENT_BASE + id {
+        } else if frame.id == cob_id(CLIENT_BASE, self.id) {
+            // A request that is not an SDO is answered as the dictionary
+            // answers any command it does not know: aborted.
             let answer = match Sdo::decode(&frame.data, true) {
                 Ok(request) => inner.sdo.serve(request),
                 Err(_) => Sdo::Abort {
@@ -132,10 +134,12 @@ impl Node {
                     code: ABORT_COMMAND,
                 },
             };
+            // The server answers in eight bytes or with what an upload holds,
+            // never an expedited SDO it cannot encode.
             if let Ok(bytes) = answer.encode() {
-                inner.answer(SERVER_BASE + id, &bytes);
+                inner.answer(cob_id(SERVER_BASE, self.id), &bytes);
             }
-        } else if frame.id == RPDO1_BASE + id && inner.state == State::Operational {
+        } else if frame.id == cob_id(RPDO1_BASE, self.id) && inner.state == State::Operational {
             let (index, subindex) = RPDO1_OBJECT;
             inner.sdo.insert(index, subindex, frame.data.clone());
         }
@@ -158,9 +162,11 @@ impl Inner {
         };
         self.sdo.abandon();
         let state = self.state.code();
-        self.answer(HEARTBEAT_BASE + u32::from(id), &[state]);
+        self.answer(cob_id(HEARTBEAT_BASE, id), &[state]);
     }
 
+    /// `data` to the master under `id`. Every answer is eight bytes or
+    /// fewer under an 11-bit identifier, a frame CAN carries.
     fn answer(&mut self, id: u32, data: &[u8]) {
         if let Ok(frame) = Frame::new(id, false, data) {
             self.to_master.push_back(frame);
